@@ -1,4 +1,4 @@
 repo: https://github.com/Ircama/epson_print_conf
-tag: v8.2.0
-commit: 6873e9e2ebf73530a5a2e32f7485a0292e4d2d83
+tag: v8.2.1
+commit: 3dadb97305959ef645115d36cd04f6b7137c415c
 files: epson_print_conf.py (unmodified), LICENSE

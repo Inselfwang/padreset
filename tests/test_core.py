@@ -36,6 +36,25 @@ class FakeEpson(epc.EpsonPrinter):
         return "TEST"
 
 
+class AllOnes(dict):
+    """EEPROM where every cell not written yet reads 0xFF."""
+
+    def get(self, key, default=None):
+        return super().get(key, 0xFF)
+
+
+class RecordingEpson(FakeEpson):
+    """Remembers the order of the writes."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.written = []
+
+    def write_eeprom(self, oid, value, label="", report=None):
+        self.written.append((oid, value))
+        return super().write_eeprom(oid, value, label, report)
+
+
 def et2500_mem(level_raw=0x12FA):
     mem = {192 + i: ord(c) for i, c in enumerate(SERIAL)}
     mem.update({24: level_raw & 0xFF, 25: (level_raw >> 8) & 0xFF, 30: (level_raw >> 16) & 0xFF,
@@ -63,15 +82,15 @@ def test_reset_plan_matches_upstream_for_every_model():
     """The cells we back up must be exactly the cells upstream writes."""
     checked = 0
     for model in sorted(epc.EpsonPrinter().valid_printers):
-        p = epc.EpsonPrinter(model=model, hostname="fake")
-        written = []
-        p.write_eeprom = lambda oid, value, label="", report=None: written.append((oid, value)) or True
+        p = RecordingEpson(AllOnes(), IDLE, model=model)
         result = p.reset_waste_ink_levels()
         plan = core.reset_plan(p.parm)
         if result is None:
             assert plan == {}, model
             continue
-        assert written == list(plan.items()), model
+        assert result is True, model
+        flags = [(a, 0xFF & mask) for a, mask in core.reset_flags(p.parm).items()]
+        assert p.written == list(plan.items()) + flags, model
         checked += 1
     assert checked > 100
 
@@ -235,3 +254,63 @@ def test_restore_rejects_foreign_or_tampered_backup(printer):
     other = store.save_backup({"serial": "OTHER00001", "model": "ET-2500", "cells": {"24": 1}})
     with pytest.raises(core.OperationError):
         s.restore(other, SERIAL)
+
+
+# ------------------------------------- models with a waste pad error flag
+
+FLAG = 0x100
+
+
+@pytest.fixture
+def et2814(printer):
+    """ET-2814: zero counters are not enough, bit 0 of FLAG must be cleared."""
+    mem = {1604 + i: ord(c) for i, c in enumerate(SERIAL)}
+    mem.update({48: 0x00, 49: 0x10, 54: 0x50, FLAG: 0xA5})
+    printer.update(mem=mem, name="EPSON ET-2814 Series")
+    return printer
+
+
+def test_reset_clears_only_the_error_bit(et2814):
+    s = core.Session("1.2.3.4")
+    s.inspect()
+    res = s.reset(SERIAL)
+    assert et2814["mem"][FLAG] == 0xA4
+    assert res["cells"][-1] == {"addr": FLAG, "before": 0xA5, "written": 0xA4, "after": 0xA4}
+
+
+def test_restore_brings_the_error_flag_back(et2814):
+    s = core.Session("1.2.3.4")
+    s.inspect()
+    res = s.reset(SERIAL)
+    assert store.load_backup(res["backup_id"])["cells"][str(FLAG)] == 0xA5
+    s.restore(res["backup_id"], SERIAL)
+    assert et2814["mem"][FLAG] == 0xA5
+    assert et2814["mem"][49] == 0x10
+
+
+def test_reset_does_not_rewrite_a_clear_flag(et2814):
+    et2814["mem"][FLAG] = 0xA4
+    et2814["kw"] = {"fail_write_at": FLAG}
+    s = core.Session("1.2.3.4")
+    s.inspect()
+    s.reset(SERIAL)
+    assert et2814["mem"][FLAG] == 0xA4
+
+
+def test_reset_reports_an_ignored_flag_write(et2814):
+    et2814["kw"] = {"lie_write_at": FLAG}
+    s = core.Session("1.2.3.4")
+    s.inspect()
+    with pytest.raises(core.OperationError) as e:
+        s.reset(SERIAL)
+    assert e.value.code == "verify_failed"
+
+
+def test_reset_flag_write_failure_keeps_backup(et2814):
+    et2814["kw"] = {"fail_write_at": FLAG}
+    s = core.Session("1.2.3.4")
+    s.inspect()
+    with pytest.raises(core.OperationError) as e:
+        s.reset(SERIAL)
+    assert e.value.code == "write_failed" and e.value.params["addr"] == FLAG
+    assert store.load_backup(e.value.params["backup_id"])["serial"] == SERIAL

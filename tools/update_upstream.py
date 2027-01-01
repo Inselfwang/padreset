@@ -38,7 +38,7 @@ def plain(v):
     if isinstance(v, dict): return {str(k): plain(x) for k, x in v.items()}
     if isinstance(v, (list, tuple)): return [plain(x) for x in v]
     return v
-keys = ("read_key", "write_key", "main_waste", "borderless_waste", "raw_waste_reset", "serial_number")
+keys = ("read_key", "write_key", "main_waste", "borderless_waste", "raw_waste_reset", "waste_reset_commit", "serial_number")
 print(json.dumps({m: plain({k: p.PRINTER_CONFIG[m].get(k) for k in keys}) for m in sorted(p.valid_printers)}))
 """
 

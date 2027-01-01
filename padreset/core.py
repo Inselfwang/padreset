@@ -61,6 +61,15 @@ def reset_plan(parm):
     return plan
 
 
+def reset_flags(parm):
+    """{address: AND mask} applied after the counters are zeroed.
+
+    Some models (ET-281x) keep a separate "waste pad full" flag; until it is
+    cleared they report the error even with every counter at zero.
+    """
+    return dict((parm or {}).get("waste_reset_commit", {}))
+
+
 def mask_serial(serial):
     if not serial:
         return ""
@@ -106,6 +115,7 @@ class Session:
         self.serial = None
         self.firmware = None
         self.plan = {}
+        self.flags = {}
         self.levels = None
 
     def _new_printer(self, model=None):
@@ -200,6 +210,7 @@ class Session:
             out["reason"] = None
         self.model, self.printer, self.serial = model, printer, serial
         self.firmware, self.plan, self.levels = out["firmware"], plan, levels
+        self.flags = reset_flags(parm)
         out["backups"] = self.backups()
         return out
 
@@ -258,11 +269,22 @@ class Session:
             return None
         return {a: int(v, 16) for a, v in zip(addrs, values)}
 
+    def _clear_flags(self):
+        """Clear the error bits, keep the others. Returns {address: value}."""
+        if not self.flags:
+            return {}
+        current = self._read_cells(self.flags, "padreset_flags")
+        if current is None:
+            raise OperationError("write_failed", addr=next(iter(self.flags)))
+        target = {a: current[a] & mask for a, mask in self.flags.items()}
+        self._write_cells({a: v for a, v in target.items() if v != current[a]}, "padreset_flags")
+        return target
+
     def reset(self, expected_serial, progress=lambda stage: None):
         """Back up, write the reset values, read back. Returns a result dict."""
         progress(0)
         fresh = self._recheck(expected_serial)
-        addrs = list(self.plan)
+        addrs = [*self.plan, *self.flags]
         before = self._read_cells(addrs, "padreset_backup")
         if before is None:
             raise OperationError("backup_read_failed")
@@ -279,22 +301,23 @@ class Session:
         progress(1)
         try:
             self._write_cells(self.plan, "padreset_reset")
+            written = {**self.plan, **self._clear_flags()}
         except OperationError as exc:
             exc.params["backup_id"] = backup_id
             raise
 
         progress(2)
         after = self._read_cells(addrs, "padreset_verify")
-        if after is None or any(after[a] != v for a, v in self.plan.items()):
+        if after is None or any(after[a] != v for a, v in written.items()):
             raise OperationError("verify_failed", backup_id=backup_id)
         levels = _safe(self.printer.get_waste_ink_levels)
-        log.info("Reset done: wrote %s, read back %s, levels now %s", self.plan, after, levels)
+        log.info("Reset done: wrote %s, read back %s, levels now %s", written, after, levels)
         return {
             "backup_id": backup_id,
             "before": overall_level(fresh["levels"]),
             "after": overall_level(levels),
             "levels": levels,
-            "cells": _cell_report(before, self.plan, after),
+            "cells": _cell_report(before, written, after),
         }
 
     def restore(self, backup_id, expected_serial, progress=lambda stage: None):
@@ -304,7 +327,7 @@ class Session:
         if rec.get("serial") != expected_serial or rec.get("model") != self.model:
             raise OperationError("backup_mismatch")
         cells = {int(a): int(v) for a, v in rec["cells"].items()}
-        if not set(cells) <= set(self.plan) or not all(0 <= v <= 255 for v in cells.values()):
+        if not set(cells) <= {*self.plan, *self.flags} or not all(0 <= v <= 255 for v in cells.values()):
             raise OperationError("backup_mismatch")
         self._recheck(expected_serial)
         current = self._read_cells(list(cells), "padreset_current")

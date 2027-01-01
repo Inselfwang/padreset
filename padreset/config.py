@@ -1,6 +1,6 @@
 """App-wide constants. Links live here so they are changed in one place."""
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 
 APP_NAME = {"zh": "清零助手", "en": "PadReset"}
 AUTHOR = "Inselfwang"
